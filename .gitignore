@@ -1,0 +1,6 @@
+data/
+*.nmea
+S0*.csv
+stations.csv
+maintenance_log.md
+__pycache__/
