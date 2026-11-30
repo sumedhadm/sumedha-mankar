@@ -8,3 +8,5 @@ S05,rh_pct,2025-03-07 12:10,2025-03-11 00:00,humidity above 100%,exclude,"451 re
 S06,all,2025-03-24 10:10,2025-04-11 17:50,logger clock wrong,correct,GPS time shows the logger clock is 6 h behind real UTC here; add 6 h to these timestamps.
 S08,all,2025-03-16 14:00,2025-03-18 01:30,missing data,exclude,214 expected 10-minute readings are missing between 2025-03-16 13:50 and 2025-03-18 01:40.
 S08,all,2025-04-05 00:00,2025-04-05 23:50,repeated rows,correct,144 rows are exact copies of earlier rows; drop the second copy.
+S02,pressure_hpa,2025-03-21 17:20,2025-04-11 23:50,sudden pressure offset,correct,"Pressure jumps +6.7 hPa in under an hour relative to the other stations and stays shifted; the other stations do not move, so it is the sensor. Subtract 6.7 hPa."
+S07,wind_kmh,2025-03-26 15:40,2025-04-11 23:50,wind scale changed,correct,"Wind drops to 0.25 x the usual level against the other stations and stays there. That is the m/s labelled as km/h ratio, so the new sensor probably reports in the wrong unit; multiply by 3.6."

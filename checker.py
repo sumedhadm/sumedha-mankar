@@ -1,4 +1,3 @@
-
 import os
 import re
 import sys
@@ -7,7 +6,7 @@ import pandas as pd
 
 
 def find_station_files(folder):
-    # Find S01.csv, S02.csv ... in the folder (or in folder/data)
+    """Return {station_id: path} for files named S01.csv, S02.csv ... (folder or folder/data)."""
     found = {}
     for sub in (folder, os.path.join(folder, "data")):
         if not os.path.isdir(sub):
@@ -47,7 +46,7 @@ def check_stuck(df, station, channel, min_len=12):
 
 
 def rows_to_runs(df, mask, max_hole=1):
-    # Group flagged rows that sit near each other into one run: (start, end, count)
+    """Group flagged rows that sit next to each other into runs. Returns (start, end, count) tuples."""
     idx = list(df.index[mask])
     runs = []
     for i in idx:
@@ -103,7 +102,7 @@ def find_gps_file(folder, station):
 
 
 def read_clock_offsets(path):
-    # For every GPRMC sentence: how far is the logger clock from the GPS clock (in minutes)?
+    # For every $GPRMC sentence: how far is the logger clock from the GPS clock (in minutes)?
     rows = []
     with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
@@ -151,21 +150,112 @@ def check_clock(df, station, gps_path):
     return flags
 
 
+def load_panel(frames, column):
+    # One table: a row per timestamp, a column per station (repeated timestamps: keep the first)
+    cols = {}
+    for station, df in frames.items():
+        d = df.copy()
+        d["t"] = pd.to_datetime(d["timestamp_utc"])
+        cols[station] = d.drop_duplicates("t").set_index("t")[column]
+    return pd.DataFrame(cols).sort_index()
+
+
+def check_pressure_jumps(frames):
+    # A real weather change moves every station. A new/faulty sensor moves only ONE station, suddenly, and stays.
+    flags = []
+    panel = load_panel(frames, "pressure_hpa")
+    if panel.shape[1] < 4:
+        return flags
+    anomaly = panel - panel.median()
+    for station in panel.columns:
+        diff = anomaly[station] - anomaly.drop(columns=station).median(axis=1)
+        before = diff.rolling(6, min_periods=4).mean()
+        sudden = before.shift(-6) - before               # 1 hour after minus 1 hour before
+        if sudden.abs().max() != sudden.abs().max():     # all empty
+            continue
+        when = sudden.abs().idxmax()
+        long_before = diff.rolling(432, min_periods=144).median()   # about 3 days
+        long_shift = long_before.shift(-432)[when] - long_before[when]
+        if abs(sudden[when]) < 3 or abs(long_shift) < 0.8 * abs(sudden[when]):
+            continue   # small, or it did not stay: probably weather
+        first_bad = when + pd.Timedelta(minutes=10)
+        end = panel.index[panel[station].notna()][-1]
+        size = diff[diff.index >= first_bad].median() - diff[diff.index < first_bad].median()
+        flags.append(make_flag(
+            station, "pressure_hpa", first_bad.strftime("%Y-%m-%d %H:%M"), end.strftime("%Y-%m-%d %H:%M"),
+            "sudden pressure offset", "correct",
+            f"Pressure jumps {size:+.1f} hPa in under an hour relative to the other stations and stays shifted; "
+            f"the other stations do not move, so it is the sensor. Subtract {size:.1f} hPa."))
+    return flags
+
+
+UNIT_FACTORS = {"m/s labelled as km/h": 1 / 3.6, "mph labelled as km/h": 1 / 1.609, "knots labelled as km/h": 1 / 1.852}
+
+
+def check_wind_scale(frames):
+    # Compare each station's wind with the median of the others over 5-day windows. A sudden, lasting change of scale = new sensor.
+    flags = []
+    panel = load_panel(frames, "wind_kmh")
+    if panel.shape[1] < 4:
+        return flags
+    window = 720
+    for station in panel.columns:
+        others = panel.drop(columns=station).median(axis=1)
+        ratio = panel[station].rolling(window, min_periods=int(0.8 * window)).sum() / \
+            others.rolling(window, min_periods=int(0.8 * window)).sum()
+        change = (ratio.shift(-window) / ratio).replace([float("inf")], float("nan"))
+        if change.notna().sum() == 0:
+            continue
+        when = (change - 1).abs().idxmax()
+        factor = change[when]
+        if 0.45 < factor < 2.2:
+            continue
+        name = next((n for n, f in UNIT_FACTORS.items() if abs(factor / f - 1) < 0.2), None)
+        if name is None and 0.3 < factor < 3:
+            continue   # some change, but natural differences between windy and sheltered sites can look like this
+        # Pin down the moment with a shorter window (3 hours either side)
+        near = panel.loc[when - pd.Timedelta(hours=6): when + pd.Timedelta(hours=6)]
+        o = others.loc[near.index]
+        best, best_t = 1.0, when
+        for t in near.index[18:-18]:
+            i = near.index.get_loc(t)
+            b = near[station].iloc[i - 18:i].sum() / max(o.iloc[i - 18:i].sum(), 0.1)
+            a = near[station].iloc[i:i + 18].sum() / max(o.iloc[i:i + 18].sum(), 0.1)
+            if b > 0 and a / b < best:
+                best, best_t = a / b, t
+        end = panel.index[panel[station].notna()][-1]
+        if name:
+            action = "correct"
+            multiplier = 1 / UNIT_FACTORS[name]
+            note = (f"Wind drops to {factor:.2f} x the usual level against the other stations and stays there. "
+                    f"That is the {name} ratio, so the new sensor probably reports in the wrong unit; multiply by {multiplier:.1f}.")
+        else:
+            action = "exclude"
+            note = f"Wind level changes to {factor:.2f} x the other stations and stays; no known unit explains it."
+        flags.append(make_flag(
+            station, "wind_kmh", best_t.strftime("%Y-%m-%d %H:%M"), end.strftime("%Y-%m-%d %H:%M"),
+            "wind scale changed", action, note))
+    return flags
+
+
 def main():
     if len(sys.argv) != 2:
         print("Usage: python checker.py <pack folder>")
         sys.exit(1)
 
     files = find_station_files(sys.argv[1])
+    frames = {station: pd.read_csv(path) for station, path in files.items()}
     all_flags = []
-    for station, path in files.items():
-        df = pd.read_csv(path)
+    for station, df in frames.items():
         all_flags += check_error_codes(df, station)
         all_flags += check_stuck(df, station, "temp_c")
         all_flags += check_humidity_range(df, station)
         all_flags += check_gaps(df, station)
         all_flags += check_duplicate_rows(df, station)
         all_flags += check_clock(df, station, find_gps_file(sys.argv[1], station))
+
+    all_flags += check_pressure_jumps(frames)
+    all_flags += check_wind_scale(frames)
 
     columns = ["station_id", "channel", "start_utc", "end_utc", "issue", "action", "note"]
     out = pd.DataFrame(all_flags, columns=columns)
