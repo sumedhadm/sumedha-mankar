@@ -238,6 +238,49 @@ def check_wind_scale(frames):
     return flags
 
 
+def check_rain_gauge(frames):
+    # A blocked rain gauge reads 0 while the other stations are getting rain.
+    # When it is cleaned, the trapped water can come out in one go as a few huge readings.
+    flags = []
+    panel = load_panel(frames, "rain_mm")
+    if panel.shape[1] < 4:
+        return flags
+    for station in panel.columns:
+        rain = panel[station].dropna()
+        others = panel.drop(columns=station).median(axis=1).reindex(rain.index)
+        zero_run = (rain != 0).cumsum()           # a new number each time this station records rain
+        for _, run in rain.groupby(zero_run):
+            run = run[run == 0]
+            if len(run) < 288:                    # shorter than 2 days: not interesting
+                continue
+            wet = others.loc[run.index]
+            if wet.sum() < 5:                     # the neighbours stayed dry too: nothing wrong
+                continue
+            start = wet[wet > 0].index[0]         # first time the neighbours had rain and we did not
+            end = run.index[-1]
+            after = rain[rain.index > end]
+            dump = []
+            for t, value in after.items():        # trapped water coming out all at once
+                if value >= 3 and value > 3 * others[t]:
+                    dump.append(t)
+                else:
+                    break
+            if dump:
+                end = dump[-1]
+            dumped = rain.loc[dump].sum() if dump else 0
+            typical = panel.drop(columns=station).loc[start:end].sum().median()   # what a typical neighbour collected
+            days = (run.index[-1] - start).total_seconds() / 86400
+            note = (f"Reads 0 for {days:.1f} days while a typical neighbour collected {typical:.1f} mm")
+            if dump:
+                note += (f"; then {len(dump)} readings of about {rain.loc[dump].max():.1f} mm in 10 minutes "
+                         f"({dumped:.1f} mm in total) look like trapped water draining out. "
+                         f"The total is believable but the timing is not")
+            flags.append(make_flag(
+                station, "rain_mm", start.strftime("%Y-%m-%d %H:%M"), end.strftime("%Y-%m-%d %H:%M"),
+                "rain gauge blocked", "exclude", note + "."))
+    return flags
+
+
 def main():
     if len(sys.argv) != 2:
         print("Usage: python checker.py <pack folder>")
@@ -256,6 +299,7 @@ def main():
 
     all_flags += check_pressure_jumps(frames)
     all_flags += check_wind_scale(frames)
+    all_flags += check_rain_gauge(frames)
 
     columns = ["station_id", "channel", "start_utc", "end_utc", "issue", "action", "note"]
     out = pd.DataFrame(all_flags, columns=columns)
