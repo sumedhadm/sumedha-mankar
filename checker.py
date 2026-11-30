@@ -93,6 +93,64 @@ def check_duplicate_rows(df, station):
     return flags
 
 
+def find_gps_file(folder, station):
+    # GPS sentences may sit next to the csv files, in folder/data, or in folder/gps
+    for sub in (folder, os.path.join(folder, "data"), os.path.join(folder, "gps")):
+        path = os.path.join(sub, station + ".nmea")
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def read_clock_offsets(path):
+    # For every GPRMC sentence: how far is the logger clock from the GPS clock (in minutes)?
+    rows = []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            parts = line.strip().split(",")
+            try:
+                if len(parts) < 11 or parts[1] != "$GPRMC" or parts[3] != "A":
+                    continue
+                logger = pd.to_datetime(parts[0])
+                gps = pd.to_datetime(parts[10] + parts[2][:6], format="%d%m%y%H%M%S")
+            except (ValueError, IndexError):
+                continue
+            rows.append((logger, round((logger - gps).total_seconds() / 60)))
+    return pd.DataFrame(rows, columns=["logger", "offset_min"])
+
+
+def check_clock(df, station, gps_path):
+    flags = []
+    if gps_path is None:
+        return flags
+    gps = read_clock_offsets(gps_path)
+    if gps.empty:
+        return flags
+    t = pd.to_datetime(df["timestamp_utc"])
+    run_id = (gps["offset_min"] != gps["offset_min"].shift()).cumsum()
+    for _, run in gps.groupby(run_id):
+        offset = int(run["offset_min"].iloc[0])
+        if abs(offset) < 3:  # a couple of minutes of difference is fine
+            continue
+        start = run["logger"].iloc[0]
+        end = run["logger"].iloc[-1]
+        # The csv shows the exact row where the clock restarted: the first row after time went backwards
+        restarts = [t[i] for i in df.index[t.diff() < pd.Timedelta(0)]
+                    if t[i] <= start and start - t[i] < pd.Timedelta(days=1)]
+        if restarts:
+            start = min(restarts)
+        if run.index[-1] == gps.index[-1]:
+            end = max(end, t.iloc[-1])
+        hours = abs(offset) / 60
+        direction = "behind" if offset < 0 else "ahead of"
+        fix = "add" if offset < 0 else "subtract"
+        flags.append(make_flag(
+            station, "all", start.strftime("%Y-%m-%d %H:%M"), end.strftime("%Y-%m-%d %H:%M"),
+            "logger clock wrong", "correct",
+            f"GPS time shows the logger clock is {hours:g} h {direction} real UTC here; {fix} {hours:g} h to these timestamps."))
+    return flags
+
+
 def main():
     if len(sys.argv) != 2:
         print("Usage: python checker.py <pack folder>")
@@ -107,6 +165,7 @@ def main():
         all_flags += check_humidity_range(df, station)
         all_flags += check_gaps(df, station)
         all_flags += check_duplicate_rows(df, station)
+        all_flags += check_clock(df, station, find_gps_file(sys.argv[1], station))
 
     columns = ["station_id", "channel", "start_utc", "end_utc", "issue", "action", "note"]
     out = pd.DataFrame(all_flags, columns=columns)

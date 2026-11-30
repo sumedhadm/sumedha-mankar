@@ -5,5 +5,6 @@ S03,temp_c,2025-04-02 22:10,2025-04-02 22:10,sensor error code,exclude,"temp_c =
 S03,temp_c,2025-04-08 09:50,2025-04-08 09:50,sensor error code,exclude,"temp_c = 85 is a typical sensor error value, not weather."
 S03,temp_c,2025-03-18 06:00,2025-03-21 14:00,stuck sensor,exclude,temp_c stayed at exactly 6.5 for 481 readings in a row.
 S05,rh_pct,2025-03-07 12:10,2025-03-11 00:00,humidity above 100%,exclude,"451 readings above 100% RH, which is physically impossible, so the sensor is faulty."
+S06,all,2025-03-24 10:10,2025-04-11 17:50,logger clock wrong,correct,GPS time shows the logger clock is 6 h behind real UTC here; add 6 h to these timestamps.
 S08,all,2025-03-16 14:00,2025-03-18 01:30,missing data,exclude,214 expected 10-minute readings are missing between 2025-03-16 13:50 and 2025-03-18 01:40.
 S08,all,2025-04-05 00:00,2025-04-05 23:50,repeated rows,correct,144 rows are exact copies of earlier rows; drop the second copy.
