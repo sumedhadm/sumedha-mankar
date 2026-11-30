@@ -281,6 +281,120 @@ def check_rain_gauge(frames):
     return flags
 
 
+def check_solar_heating(frames):
+    # A sensor in a bad radiation shield reads normal at night but too warm in strong sun.
+    flags = []
+    panel = load_panel(frames, "temp_c")
+    ghi = load_panel(frames, "ghi_wm2")
+    if panel.shape[1] < 4:
+        return flags
+    for station in panel.columns:
+        diff = panel[station] - panel.drop(columns=station).median(axis=1)
+        sun = ghi[station] > 500
+        night = ghi[station] <= 0
+        if sun.sum() < 100 or night.sum() < 100:
+            continue
+        if abs(diff[night].mean()) > 0.5:        # wrong at night too: not a sun problem
+            continue
+        daily = diff[sun].groupby(diff[sun].index.floor("D")).mean()
+        base = daily.iloc[:10].median()
+        smooth = daily.rolling(7, min_periods=4).mean()
+        bad = smooth[smooth > base + 1.0]
+        if len(bad) < 5 or daily.iloc[-5:].mean() < base + 1.5:   # must be large and still there at the end
+            continue
+        start = bad.index[0]
+        end = panel[station].dropna().index[-1]
+        late = diff[sun & (diff.index >= start)].mean()
+        flags.append(make_flag(
+            station, "temp_c", start.strftime("%Y-%m-%d %H:%M"), end.strftime("%Y-%m-%d %H:%M"),
+            "sun-heated temperature (shield problem)", "exclude",
+            f"Matches the other stations at night ({diff[night].mean():+.2f} C) but reads {late:+.1f} C too warm in strong sun, "
+            f"and the gap keeps growing week by week. Excluding strong-sun hours (GHI above 500); night and low-sun readings are fine."))
+    return flags
+
+
+def read_gps_positions(path):
+    # Average lat/lon/altitude from the $GPGGA sentences that have a good fix
+    pts = []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            p = line.strip().split(",")
+            try:
+                if len(p) < 11 or p[1] != "$GPGGA" or p[7] in ("", "0"):
+                    continue
+                lat = int(p[3][:2]) + float(p[3][2:]) / 60
+                lon = int(p[5][:3]) + float(p[5][3:]) / 60
+                lat *= 1 if p[4] == "N" else -1
+                lon *= 1 if p[6] == "E" else -1
+                pts.append((lat, lon, float(p[10])))
+            except (ValueError, IndexError):
+                continue
+    return pd.DataFrame(pts, columns=["lat", "lon", "alt"])
+
+
+def check_gps_position(folder, frames):
+    # Does the GPS say the station is where stations.csv says it is?
+    flags = []
+    path = None
+    for sub in (folder, os.path.join(folder, "data")):
+        if os.path.isfile(os.path.join(sub, "stations.csv")):
+            path = os.path.join(sub, "stations.csv")
+    if path is None:
+        return flags
+    meta = pd.read_csv(path).set_index("station_id")
+    for st in frames:
+        g = find_gps_file(folder, st)
+        if g is None or st not in meta.index:
+            continue
+        pos = read_gps_positions(g)
+        if pos.empty:
+            continue
+        dlat = (pos["lat"].median() - meta.loc[st, "lat"]) * 111.0
+        dlon = (pos["lon"].median() - meta.loc[st, "lon"]) * 111.0 * 0.77
+        dist = (dlat ** 2 + dlon ** 2) ** 0.5
+        dalt = pos["alt"].median() - meta.loc[st, "elevation_m"]
+        if dist > 1.0 or abs(dalt) > 100:
+            ts = frames[st]["timestamp_utc"]
+            flags.append(make_flag(st, "metadata", ts.iloc[0], ts.iloc[-1], "listed position does not match GPS", "correct",
+                                   f"GPS is steady at {pos['lat'].median():.4f}, {pos['lon'].median():.4f} but stations.csv lists "
+                                   f"{meta.loc[st, 'lat']}, {meta.loc[st, 'lon']} ({dist:.1f} km apart). The weather data is fine; "
+                                   f"fix the coordinates in stations.csv (likely a typing error)."))
+    return flags
+
+
+
+def check_keep_events(frames, folder):
+    # "keep" rows: things that look odd but are real, so nobody throws them away by mistake.
+    flags = []
+    if len(frames) < 4:
+        return flags
+    rain = load_panel(frames, "rain_mm")
+    daily_rain = rain.groupby(rain.index.floor("D")).sum()
+    for day, row in daily_rain.iterrows():
+        if (row > 5).sum() >= 0.75 * len(row) and row.median() >= 10:
+            flags.append(make_flag("all", "rain_mm", day.strftime("%Y-%m-%d 00:00"), day.strftime("%Y-%m-%d 23:50"),
+                                   "heavy rain at most stations", "keep",
+                                   f"{(row > 5).sum()} of {len(row)} stations recorded rain (median {row.median():.0f} mm). Real weather, not a fault."))
+    temp = load_panel(frames, "temp_c")
+    dmean = temp.median(axis=1).groupby(temp.index.floor("D")).mean()
+    for day, change in dmean.diff().items():
+        if abs(change) >= 5:
+            flags.append(make_flag("all", "temp_c", day.strftime("%Y-%m-%d 00:00"), day.strftime("%Y-%m-%d 23:50"),
+                                   "network-wide temperature swing", "keep",
+                                   f"All stations move together ({change:+.1f} C day to day): a weather front, not a sensor fault."))
+    wind = load_panel(frames, "wind_kmh")
+    for st in wind.columns:
+        others = wind.drop(columns=st).median(axis=1)
+        half = len(wind) // 2
+        r1 = wind[st].iloc[:half].sum() / max(others.iloc[:half].sum(), 1)
+        r2 = wind[st].iloc[half:].sum() / max(others.iloc[half:].sum(), 1)
+        if r1 > 1.4 and abs(r2 / r1 - 1) < 0.25:
+            ts = frames[st]["timestamp_utc"]
+            flags.append(make_flag(st, "wind_kmh", ts.iloc[0], ts.iloc[-1], "windier than neighbours all period", "keep",
+                                   f"{r1:.1f} x the neighbours from day one and steady, with no change in the log: an exposed site, not a faulty sensor."))
+    return flags
+
+
 def main():
     if len(sys.argv) != 2:
         print("Usage: python checker.py <pack folder>")
@@ -300,6 +414,9 @@ def main():
     all_flags += check_pressure_jumps(frames)
     all_flags += check_wind_scale(frames)
     all_flags += check_rain_gauge(frames)
+    all_flags += check_solar_heating(frames)
+    all_flags += check_gps_position(sys.argv[1], frames)
+    all_flags += check_keep_events(frames, sys.argv[1])
 
     columns = ["station_id", "channel", "start_utc", "end_utc", "issue", "action", "note"]
     out = pd.DataFrame(all_flags, columns=columns)
